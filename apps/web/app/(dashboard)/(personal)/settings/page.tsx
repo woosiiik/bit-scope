@@ -67,6 +67,7 @@ import {
 } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { TelegramSection } from '@/components/settings/telegram-section';
+import { EXCHANGE_WHITELIST_IP } from '@/lib/exchange/whitelist-ip';
 
 /** 거래소별 API Key 등록 상태 */
 interface RegisteredKeyInfo {
@@ -569,7 +570,7 @@ export default function SettingsPage() {
               업비트, 빗썸, 코인원에서 API Key를 발급받을 때 아래 IP를 반드시 허용 목록에 추가하세요.
             </p>
             <p className="mt-1.5 select-all rounded bg-blue-50 px-2.5 py-1 font-mono text-sm font-bold text-blue-900 dark:bg-blue-900/40 dark:text-blue-200 inline-block">
-              158.179.168.88
+              {EXCHANGE_WHITELIST_IP}
             </p>
           </div>
         </CardContent>
@@ -976,7 +977,7 @@ function RegisterForm({
                 거래소에서 API Key를 발급받을 때 아래 IP를 반드시 허용 목록에 추가하세요.
               </p>
               <p className="mt-2 select-all rounded bg-blue-100 px-3 py-1.5 font-mono text-base font-bold text-blue-900 dark:bg-blue-900/50 dark:text-blue-200">
-                158.179.168.88
+                {EXCHANGE_WHITELIST_IP}
               </p>
             </div>
           </div>

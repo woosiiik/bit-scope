@@ -59,6 +59,7 @@ import {
   CardTitle,
 } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
+import { EXCHANGE_WHITELIST_IP } from '@/lib/exchange/whitelist-ip';
 
 /** OnboardingWizard Props */
 interface OnboardingWizardProps {
@@ -567,7 +568,7 @@ function ApiKeyStep({ onboarding, walletAddress }: ApiKeyStepProps) {
                 국내 거래소에서 API Key를 발급받을 때 아래 IP를 반드시 허용 목록에 추가하세요.
               </p>
               <p className="mt-2 select-all rounded bg-blue-100 px-3 py-1.5 font-mono text-base font-bold text-blue-900 dark:bg-blue-900/50 dark:text-blue-200">
-                158.179.168.88
+                {EXCHANGE_WHITELIST_IP}
               </p>
             </div>
           </div>
