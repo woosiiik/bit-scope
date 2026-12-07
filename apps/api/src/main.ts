@@ -5,12 +5,20 @@
  * CORS 및 서버 포트를 구성한다.
  */
 
+import { setDefaultAutoSelectFamilyAttemptTimeout } from 'net';
 import { NestFactory } from '@nestjs/core';
 import { ValidationPipe, Logger } from '@nestjs/common';
 import { AppModule } from './app.module';
 import { GlobalHttpExceptionFilter } from './common/filters/http-exception.filter';
 import { LoggingInterceptor } from './common/interceptors/logging.interceptor';
 import { TransformInterceptor } from './common/interceptors/transform.interceptor';
+
+// Happy Eyeballs(IPv4/IPv6 교차 시도)의 주소별 연결 대기 시간을 늘린다.
+// Node 기본값 250ms는 RTT가 긴 해외 호스트에서 부족하다. 예: 서버 → api.telegram.org RTT 약 240ms.
+// IPv4 연결이 250ms 안에 끝나지 못하면 다음 후보인 IPv6로 넘어가는데,
+// Docker 컨테이너에는 IPv6 경로가 없어 즉시 실패하고 전체가 ETIMEDOUT으로 끝난다.
+// 모든 외부 연결(fetch, http 등)보다 먼저 설정해야 하므로 모듈 최상단에서 호출한다.
+setDefaultAutoSelectFamilyAttemptTimeout(1000);
 
 async function bootstrap() {
   const logger = new Logger('Bootstrap');
