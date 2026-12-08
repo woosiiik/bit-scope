@@ -95,6 +95,7 @@ export async function POST(
     exchange,
     signedRequest,
     cacheEndpoint: EXCHANGE_ENDPOINTS[exchange].futuresPositions,
+    useCache: false,
   });
 
   // 릴레이 실패 시 오류 반환

@@ -351,23 +351,28 @@ describe('Balance Route Handler', () => {
     expect(data.error).toBeDefined();
   });
 
-  it('캐시된 데이터를 반환하고 cached 플래그를 설정한다', async () => {
-    createMockFetch(upbitBalanceResponse);
+  it('사용자별 잔고는 서버 캐시에 저장하지 않고 매 요청마다 거래소를 호출한다', async () => {
+    // 캐시 키에 사용자 식별 정보가 없으므로, 캐시하면 다른 사용자의 잔고가 반환된다.
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify(upbitBalanceResponse), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
 
     const signedRequest = createSignedRequest();
 
-    // 첫 번째 요청: 캐시 저장
-    const request1 = createPostRequest(signedRequest);
-    const response1 = await balancePOST(request1, createRouteParams('upbit'));
-    const data1 = await parseResponse(response1);
-    expect(data1.cached).toBe(false);
+    const data1 = await parseResponse(
+      await balancePOST(createPostRequest(signedRequest), createRouteParams('upbit')),
+    );
+    const data2 = await parseResponse(
+      await balancePOST(createPostRequest(signedRequest), createRouteParams('upbit')),
+    );
 
-    // 두 번째 요청: 캐시 히트
-    const request2 = createPostRequest(signedRequest);
-    const response2 = await balancePOST(request2, createRouteParams('upbit'));
-    const data2 = await parseResponse(response2);
+    expect(data1.cached).toBe(false);
     expect(data2.success).toBe(true);
-    expect(data2.cached).toBe(true);
+    expect(data2.cached).toBe(false);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -704,25 +709,26 @@ describe('Orders Route Handler', () => {
     expect(data.error).toBeDefined();
   });
 
-  it('캐시된 주문 내역 데이터를 반환한다', async () => {
-    createMockFetch(upbitOrdersResponse);
+  it('사용자별 주문 내역은 서버 캐시에 저장하지 않는다', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify(upbitOrdersResponse), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
 
     const signedRequest = createSignedRequest({
       url: 'https://api.upbit.com/v1/orders',
     });
 
-    // 첫 번째 요청: 캐시 저장
-    const request1 = createPostRequest(signedRequest);
-    const response1 = await ordersPOST(request1, createRouteParams('upbit'));
-    const data1 = await parseResponse(response1);
-    expect(data1.cached).toBe(false);
+    await ordersPOST(createPostRequest(signedRequest), createRouteParams('upbit'));
+    const data2 = await parseResponse(
+      await ordersPOST(createPostRequest(signedRequest), createRouteParams('upbit')),
+    );
 
-    // 두 번째 요청: 캐시 히트
-    const request2 = createPostRequest(signedRequest);
-    const response2 = await ordersPOST(request2, createRouteParams('upbit'));
-    const data2 = await parseResponse(response2);
     expect(data2.success).toBe(true);
-    expect(data2.cached).toBe(true);
+    expect(data2.cached).toBe(false);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
 });
 

@@ -186,6 +186,27 @@ describe('relayRequest', () => {
     expect(result.error?.code).toBe('AUTH_ERROR');
   });
 
+  it('코인원 오류 응답은 캐시에 저장하지 않고 exchangeCode를 포함한 실패를 반환한다', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({ result: 'error', error_code: '11', error_msg: 'This API key has expired.' }),
+        { status: 200 },
+      ),
+    );
+
+    const result = await relayRequest({
+      exchange: 'coinone',
+      signedRequest: mockPostSignedRequest,
+      cacheEndpoint: '/v2.1/account/balance/all',
+      useCache: false,
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.error?.code).toBe('EXCHANGE_ERROR');
+    expect(result.error?.exchangeCode).toBe('11');
+    expect(getGlobalCache().get('coinone:/v2.1/account/balance/all').hit).toBe(false);
+  });
+
   it('POST 요청을 올바르게 릴레이한다', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(JSON.stringify({ balance: '1.0' }), { status: 200 }),
@@ -442,6 +463,35 @@ describe('fetchWithTimeout', () => {
       expect(error).toBeInstanceOf(ProxyError);
       expect((error as ProxyError).code).toBe('NETWORK_ERROR');
     }
+  });
+
+  it('코인원 HTTP 200 + result "error" 응답은 EXCHANGE_ERROR와 거래소 오류 코드로 throw한다', async () => {
+    // 실제 코인원 응답 (잘못된 access_token, 2026-12-08 확인): HTTP 200
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({ result: 'error', error_code: '12', error_msg: 'Invalid access_token' }),
+        { status: 200 },
+      ),
+    );
+
+    try {
+      await fetchWithTimeout('coinone', mockPostSignedRequest);
+      expect.fail('ProxyError가 발생해야 한다');
+    } catch (error) {
+      expect(error).toBeInstanceOf(ProxyError);
+      expect((error as ProxyError).code).toBe('EXCHANGE_ERROR');
+      expect((error as ProxyError).statusCode).toBe(400);
+      expect((error as ProxyError).exchangeCode).toBe('12');
+    }
+  });
+
+  it('코인원 result "success" 응답은 그대로 반환한다', async () => {
+    const body = { result: 'success', error_code: '0', balances: [] };
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify(body), { status: 200 }),
+    );
+
+    await expect(fetchWithTimeout('coinone', mockPostSignedRequest)).resolves.toEqual(body);
   });
 
   it('fetch에 AbortSignal을 전달한다', async () => {

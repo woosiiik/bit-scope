@@ -219,14 +219,14 @@ describe('createHmacSignature', () => {
     expect(sig1).not.toBe(sig2);
   });
 
-  it('Secret Key를 대문자로 변환하여 HMAC 서명을 생성한다', () => {
+  it('Secret Key를 그대로 HMAC 키로 사용한다 (공식 문서 v2.1)', () => {
     const encodedPayload = 'test-payload';
     const secretKey = 'my-secret';
 
     const signature = createHmacSignature(encodedPayload, secretKey);
 
-    // 직접 계산하여 비교 (Secret Key를 대문자로 변환)
-    const expected = CryptoJS.HmacSHA512(encodedPayload, secretKey.toUpperCase());
+    // 직접 계산하여 비교 (Secret Key 원문 그대로)
+    const expected = CryptoJS.HmacSHA512(encodedPayload, secretKey);
     const expectedHex = expected.toString(CryptoJS.enc.Hex);
 
     expect(signature).toBe(expectedHex);
@@ -239,7 +239,7 @@ describe('createHmacSignature', () => {
     expect(signature.length).toBe(128);
 
     // 직접 검증
-    const expected = CryptoJS.HmacSHA512('', testSecretKey.toUpperCase());
+    const expected = CryptoJS.HmacSHA512('', testSecretKey);
     const expectedHex = expected.toString(CryptoJS.enc.Hex);
     expect(signature).toBe(expectedHex);
   });
@@ -473,7 +473,7 @@ describe('validateApiKey', () => {
   it('잔고 조회 성공 시 유효한 API Key로 판정한다', async () => {
     fetchSpy.mockResolvedValue({
       ok: true,
-      json: () => Promise.resolve({ result: 'success', balances: [] }),
+      json: () => Promise.resolve({ success: true, data: { exchange: 'coinone', holdings: [], krwBalance: 0, timestamp: 0 } }),
     });
 
     const result = await validateApiKey(TEST_API_KEY);
@@ -487,7 +487,7 @@ describe('validateApiKey', () => {
   it('프록시 엔드포인트(/api/exchange/coinone/balance)에 요청을 보낸다', async () => {
     fetchSpy.mockResolvedValue({
       ok: true,
-      json: () => Promise.resolve({ result: 'success', balances: [] }),
+      json: () => Promise.resolve({ success: true, data: { exchange: 'coinone', holdings: [], krwBalance: 0, timestamp: 0 } }),
     });
 
     await validateApiKey(TEST_API_KEY);
@@ -511,145 +511,50 @@ describe('validateApiKey', () => {
     expect(body.signedRequest.headers['X-COINONE-SIGNATURE']).toBeTruthy();
   });
 
-  it('코인원 API 오류 result "error" + errorCode "101"(Invalid Access Token) 시 INVALID_KEY로 판정한다', async () => {
+  /**
+   * 코인원은 인증 오류를 HTTP 200 + { result: "error", error_code }로 응답하고,
+   * 프록시(Route Handler)가 이를 HTTP 400 + { success: false, error: { code: 'EXCHANGE_ERROR', exchangeCode } }로 변환한다.
+   * 오류 코드 출처: https://docs.coinone.co.kr/docs/error-code
+   */
+  function mockProxyCoinoneError(exchangeCode: string, msg: string) {
     fetchSpy.mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({
-        result: 'error',
-        errorCode: '101',
-        errorMessage: 'Invalid Access Token',
-      }),
+      ok: false,
+      status: 400,
+      json: () =>
+        Promise.resolve({
+          success: false,
+          error: {
+            message: `거래소 API 오류: coinone ${exchangeCode} - ${msg}`,
+            code: 'EXCHANGE_ERROR',
+            statusCode: 400,
+            exchangeCode,
+          },
+        }),
     });
+  }
+
+  it.each([
+    ['12', 'Invalid access_token', 'INVALID_KEY', '잘못된 API 키'],
+    ['27', 'Access Token does not exist', 'INVALID_KEY', '잘못된 API 키'],
+    ['123', 'API signature is not correct', 'INVALID_KEY', '잘못된 API 키'],
+    ['151', "It's V2 API. V1 Access token is not acceptable", 'INVALID_KEY', '잘못된 API 키'],
+    ['11', 'This API key has expired.', 'INVALID_KEY', '만료'],
+    ['10', 'This IP address is not allowed.', 'INSUFFICIENT_PERMISSION', '허용 IP'],
+    ['40', 'Invalid API permission', 'INSUFFICIENT_PERMISSION', '권한이 부족'],
+    ['4', 'Blocked user access', 'INSUFFICIENT_PERMISSION', '권한이 부족'],
+    ['133', 'V2.1 Nonce must be UUID', 'INVALID_KEY', '서명 생성'],
+  ])('코인원 오류 코드 %s(%s) 시 %s로 판정한다', async (code, msg, expectedCode, expectedText) => {
+    mockProxyCoinoneError(code, msg);
 
     const result = await validateApiKey(TEST_API_KEY);
 
     expect(result.isValid).toBe(false);
-    expect(result.errorCode).toBe('INVALID_KEY');
-    expect(result.errorMessage).toContain('잘못된 API 키');
-  });
-
-  it('코인원 API 오류 errorCode "11"(Access Token is not exist) 시 INVALID_KEY로 판정한다', async () => {
-    fetchSpy.mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({
-        result: 'error',
-        errorCode: '11',
-        errorMessage: 'Access Token is not exist',
-      }),
-    });
-
-    const result = await validateApiKey(TEST_API_KEY);
-
-    expect(result.isValid).toBe(false);
-    expect(result.errorCode).toBe('INVALID_KEY');
-  });
-
-  it('코인원 API 오류 errorCode "104"(Invalid Signature) 시 INVALID_KEY로 판정한다', async () => {
-    fetchSpy.mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({
-        result: 'error',
-        errorCode: '104',
-        errorMessage: 'Invalid Signature',
-      }),
-    });
-
-    const result = await validateApiKey(TEST_API_KEY);
-
-    expect(result.isValid).toBe(false);
-    expect(result.errorCode).toBe('INVALID_KEY');
-  });
-
-  it('코인원 API 오류 errorCode "100"(Session expired) 시 INVALID_KEY로 판정한다', async () => {
-    fetchSpy.mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({
-        result: 'error',
-        errorCode: '100',
-        errorMessage: 'Session expired',
-      }),
-    });
-
-    const result = await validateApiKey(TEST_API_KEY);
-
-    expect(result.isValid).toBe(false);
-    expect(result.errorCode).toBe('INVALID_KEY');
-  });
-
-  it('코인원 API 오류 errorCode "12"(Unauthorized) 시 INSUFFICIENT_PERMISSION으로 판정한다', async () => {
-    fetchSpy.mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({
-        result: 'error',
-        errorCode: '12',
-        errorMessage: 'Unauthorized',
-      }),
-    });
-
-    const result = await validateApiKey(TEST_API_KEY);
-
-    expect(result.isValid).toBe(false);
-    expect(result.errorCode).toBe('INSUFFICIENT_PERMISSION');
-    expect(result.errorMessage).toContain('권한이 부족');
-  });
-
-  it('코인원 API 오류 errorCode "40"(Invalid API permission) 시 INSUFFICIENT_PERMISSION으로 판정한다', async () => {
-    fetchSpy.mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({
-        result: 'error',
-        errorCode: '40',
-        errorMessage: 'Invalid API permission',
-      }),
-    });
-
-    const result = await validateApiKey(TEST_API_KEY);
-
-    expect(result.isValid).toBe(false);
-    expect(result.errorCode).toBe('INSUFFICIENT_PERMISSION');
-  });
-
-  it('코인원 API 오류 errorCode "4"(Blocked User) 시 INSUFFICIENT_PERMISSION으로 판정한다', async () => {
-    fetchSpy.mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({
-        result: 'error',
-        errorCode: '4',
-        errorMessage: 'Blocked User Access',
-      }),
-    });
-
-    const result = await validateApiKey(TEST_API_KEY);
-
-    expect(result.isValid).toBe(false);
-    expect(result.errorCode).toBe('INSUFFICIENT_PERMISSION');
-  });
-
-  it('코인원 API 오류 errorCode "103"(Need to authenticate) 시 INSUFFICIENT_PERMISSION으로 판정한다', async () => {
-    fetchSpy.mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({
-        result: 'error',
-        errorCode: '103',
-        errorMessage: 'Need to authenticate',
-      }),
-    });
-
-    const result = await validateApiKey(TEST_API_KEY);
-
-    expect(result.isValid).toBe(false);
-    expect(result.errorCode).toBe('INSUFFICIENT_PERMISSION');
+    expect(result.errorCode).toBe(expectedCode);
+    expect(result.errorMessage).toContain(expectedText);
   });
 
   it('기타 코인원 API 오류 코드 시 UNKNOWN 코드를 반환한다', async () => {
-    fetchSpy.mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({
-        result: 'error',
-        errorCode: '999',
-        errorMessage: 'Unknown Error',
-      }),
-    });
+    mockProxyCoinoneError('999', 'Unknown Error');
 
     const result = await validateApiKey(TEST_API_KEY);
 
@@ -723,8 +628,7 @@ describe('validateApiKey', () => {
     expect(result.errorCode).toBe('INVALID_KEY');
   });
 
-  it('HTTP 200이고 result가 "error"가 아닌 응답 시 유효한 키로 판정한다', async () => {
-    // 프록시가 정규화된 응답을 반환하는 경우
+  it('HTTP 200이지만 정규화 데이터가 없는 응답은 UNKNOWN으로 판정한다', async () => {
     fetchSpy.mockResolvedValue({
       ok: true,
       json: () => Promise.resolve({ balances: [] }),
@@ -732,8 +636,8 @@ describe('validateApiKey', () => {
 
     const result = await validateApiKey(TEST_API_KEY);
 
-    expect(result.isValid).toBe(true);
-    expect(result.isReadOnly).toBe(true);
+    expect(result.isValid).toBe(false);
+    expect(result.errorCode).toBe('UNKNOWN');
   });
 });
 
@@ -842,10 +746,10 @@ describe('signRequest - 통합 시나리오', () => {
         CryptoJS.enc.Utf8.parse(expectedJsonString)
       );
 
-      // 직접 서명 계산 (Secret Key를 대문자로 변환)
+      // 직접 서명 계산 (Secret Key 원문 그대로)
       const expectedHmac = CryptoJS.HmacSHA512(
         expectedEncodedPayload,
-        TEST_API_KEY.secretKey.toUpperCase()
+        TEST_API_KEY.secretKey
       );
       const expectedSignature = expectedHmac.toString(CryptoJS.enc.Hex);
 
@@ -875,7 +779,7 @@ describe('signRequest - 통합 시나리오', () => {
       // payload에 대해 직접 HMAC-SHA512 계산
       const expectedHmac = CryptoJS.HmacSHA512(
         payload,
-        TEST_API_KEY.secretKey.toUpperCase()
+        TEST_API_KEY.secretKey
       );
       const expectedSignature = expectedHmac.toString(CryptoJS.enc.Hex);
 

@@ -116,6 +116,7 @@ export async function POST(
     exchange,
     signedRequest,
     cacheEndpoint: EXCHANGE_ENDPOINTS[exchange].balance,
+    useCache: false,
   });
 
   // 릴레이 실패 시 오류 반환
@@ -288,6 +289,7 @@ async function handleFuturesBalance(
     exchange,
     signedRequest,
     cacheEndpoint: futuresEndpoint ?? 'futures',
+    useCache: false,
   });
 
   // 릴레이 실패 시 오류 반환

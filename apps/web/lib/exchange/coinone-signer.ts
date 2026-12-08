@@ -246,19 +246,18 @@ export async function validateApiKey(apiKey: ApiKeyPair): Promise<ApiKeyValidati
       }),
     });
 
-    if (response.ok) {
-      const data = await response.json().catch(() => null);
+    const data = await response.json().catch(() => null);
 
+    // 코인원은 인증 오류도 HTTP 200 + { result: "error", error_code }로 응답한다.
+    // 프록시가 이를 오류로 변환하여 error.exchangeCode에 코인원 오류 코드를 담아 전달한다.
+    const exchangeCode: string | undefined = data?.error?.exchangeCode;
+    if (exchangeCode) {
+      return mapCoinoneErrorToResult(exchangeCode, data?.error?.message);
+    }
+
+    if (response.ok) {
       // Route Handler의 응답 구조: { success, data, error }
       // data.data는 정규화된 잔고 데이터이다.
-      if (data && data.success === false) {
-        // Route Handler가 오류를 반환한 경우
-        const errorCode = data.error?.code;
-        const errorMsg = data.error?.message;
-        return mapCoinoneErrorToResult(errorCode, errorMsg);
-      }
-
-      // 정규화된 잔고 데이터가 있으면 API 키가 유효한 것이다
       if (data && data.success && data.data) {
         return {
           isValid: true,
@@ -276,8 +275,7 @@ export async function validateApiKey(apiKey: ApiKeyPair): Promise<ApiKeyValidati
     }
 
     // HTTP 오류 응답 처리
-    const errorData = await response.json().catch(() => null);
-    const errorMessage = errorData?.error?.message || errorData?.message || `HTTP ${response.status}`;
+    const errorMessage = data?.error?.message || data?.message || `HTTP ${response.status}`;
 
     if (response.status === 401) {
       return {
@@ -316,32 +314,20 @@ export async function validateApiKey(apiKey: ApiKeyPair): Promise<ApiKeyValidati
 /**
  * 코인원 API 오류 코드를 API Key 유효성 검증 결과로 매핑한다.
  *
- * 코인원 API는 HTTP 200으로 응답하면서 result 필드로 오류를 전달하는 경우가 있다.
- * 주요 오류 코드 (https://docs.coinone.co.kr/docs/error-code):
- * - "4": Blocked user access (차단된 사용자)
- * - "8": Token parameter required
- * - "12": Invalid access token
- * - "21": API registration needed
- * - "40": Unauthorized API permissions
- * - "120": Missing payload (V2)
- * - "121": Invalid payload (V2)
- * - "122": Missing signature (V2)
- * - "123": Invalid signature (V2)
- * - "130-133": Nonce validation failures (V2)
- * - "151": V1 token incompatible with V2
+ * 코인원은 인증 오류도 HTTP 200 + { result: "error", error_code, error_msg }로 응답한다.
+ * 오류 코드 출처: https://docs.coinone.co.kr/docs/error-code
  *
  * @param errorCode 코인원 API 오류 코드
- * @param errorMessage 코인원 API 오류 메시지
+ * @param errorMessage 프록시가 전달한 오류 메시지
  * @returns API Key 유효성 검증 결과
  */
 function mapCoinoneErrorToResult(errorCode?: string, errorMessage?: string): ApiKeyValidationResult {
   switch (errorCode) {
-    // 잘못된 API 키 관련 오류
-    case '8':   // Token parameter required
-    case '12':  // Invalid access token
-    case '121': // Invalid payload (V2)
-    case '123': // Invalid signature (V2)
-    case '151': // V1 token incompatible with V2
+    // 잘못된 API 키
+    case '12':  // Invalid access_token
+    case '27':  // Access Token does not exist
+    case '123': // API signature is not correct
+    case '151': // V1 Access token is not acceptable (V2 API)
       return {
         isValid: false,
         isReadOnly: false,
@@ -349,10 +335,28 @@ function mapCoinoneErrorToResult(errorCode?: string, errorMessage?: string): Api
         errorCode: 'INVALID_KEY',
       };
 
-    // 권한 부족 관련 오류
+    // 만료된 API 키 (발급 후 1년)
+    case '11':
+      return {
+        isValid: false,
+        isReadOnly: false,
+        errorMessage: '코인원 API 키가 만료되었습니다. 코인원에서 새 API 키를 발급해주세요.',
+        errorCode: 'INVALID_KEY',
+      };
+
+    // 허용되지 않은 IP
+    case '10':
+      return {
+        isValid: false,
+        isReadOnly: false,
+        errorMessage: '허용되지 않은 IP에서의 요청입니다. 코인원 API 키의 허용 IP 설정을 확인해주세요.',
+        errorCode: 'INSUFFICIENT_PERMISSION',
+      };
+
+    // 권한 부족 / 접근 제한
     case '4':   // Blocked user access
-    case '21':  // API registration needed
-    case '40':  // Unauthorized API permissions
+    case '40':  // Invalid API permission
+    case '50':  // 본인인증 미완료 또는 계정 제한
       return {
         isValid: false,
         isReadOnly: false,
@@ -360,13 +364,14 @@ function mapCoinoneErrorToResult(errorCode?: string, errorMessage?: string): Api
         errorCode: 'INSUFFICIENT_PERMISSION',
       };
 
-    // 서명/페이로드 형식 관련 오류 (클라이언트 구현 이슈)
-    case '120': // Missing payload
-    case '122': // Missing signature
-    case '130': // Nonce validation failure
-    case '131': // Nonce validation failure
-    case '132': // Nonce validation failure
-    case '133': // Nonce validation failure
+    // 서명/페이로드/nonce 형식 오류 (클라이언트 구현 이슈)
+    case '120': // API payload is missing
+    case '121': // API signature is missing
+    case '122': // API nonce is missing
+    case '130': // V2 Nonce must be a positive integer
+    case '131': // V2 Nonce must be bigger than last nonce
+    case '132': // Already submitted nonce
+    case '133': // V2.1 Nonce must be UUID
       return {
         isValid: false,
         isReadOnly: false,

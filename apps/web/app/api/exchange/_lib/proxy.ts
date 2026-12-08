@@ -31,7 +31,13 @@ export interface ProxyRequestOptions {
   cacheEndpoint?: string;
   /** 캐시 키 생성에 사용될 쿼리 파라미터 */
   cacheParams?: Record<string, string>;
-  /** 캐시 사용 여부 (기본: true) */
+  /**
+   * 캐시 사용 여부 (기본: true)
+   *
+   * 캐시 키는 거래소+엔드포인트(+파라미터)로만 구성되고 사용자 식별 정보가 없다.
+   * 잔고/주문/포지션처럼 사용자별 서명 요청은 반드시 false로 호출해야 한다.
+   * 그렇지 않으면 다른 사용자의 응답(또는 오류 시 스테일 데이터)이 반환된다.
+   */
   useCache?: boolean;
   /** 캐시 TTL (밀리초). 생략 시 기본 TTL 사용 */
   cacheTtlMs?: number;
@@ -54,6 +60,8 @@ export interface ProxyResponse<T = unknown> {
     message: string;
     code: string;
     statusCode?: number;
+    /** 거래소 고유 오류 코드 (예: 코인원 error_code) */
+    exchangeCode?: string;
   };
 }
 
@@ -63,12 +71,15 @@ export class ProxyError extends Error {
   readonly code: string;
   /** HTTP 상태 코드 */
   readonly statusCode?: number;
+  /** 거래소 고유 오류 코드 (예: 코인원 error_code) */
+  readonly exchangeCode?: string;
 
-  constructor(message: string, code: string, statusCode?: number) {
+  constructor(message: string, code: string, statusCode?: number, exchangeCode?: string) {
     super(message);
     this.name = 'ProxyError';
     this.code = code;
     this.statusCode = statusCode;
+    this.exchangeCode = exchangeCode;
   }
 }
 
@@ -181,6 +192,7 @@ export async function relayRequest<T = unknown>(
         message: proxyError.message,
         code: proxyError.code,
         statusCode: proxyError.statusCode,
+        exchangeCode: proxyError.exchangeCode,
       },
     };
   }
@@ -231,6 +243,7 @@ export async function fetchWithTimeout<T = unknown>(
     }
 
     const data = (await response.json()) as T;
+    assertExchangeResultSuccess(exchange, data);
     return data;
   } catch (error) {
     if (error instanceof ProxyError) {
@@ -263,6 +276,33 @@ export async function fetchWithTimeout<T = unknown>(
   } finally {
     clearTimeout(timeoutId);
   }
+}
+
+/**
+ * HTTP 200 본문에 담긴 거래소 오류를 ProxyError로 변환한다.
+ *
+ * 코인원은 인증 실패(잘못된 키, 만료, 권한 없음 등)도 HTTP 200으로 응답하고
+ * 본문에 { result: "error", error_code, error_msg }를 담는다.
+ * 이를 성공으로 취급하면 정규화 단계에서 빈 잔고로 바뀌어 오류가 사라진다.
+ *
+ * @see https://docs.coinone.co.kr/docs/error-code
+ */
+function assertExchangeResultSuccess(exchange: ExchangeType, data: unknown): void {
+  if (exchange !== 'coinone' || !data || typeof data !== 'object') {
+    return;
+  }
+  const body = data as { result?: unknown; error_code?: unknown; error_msg?: unknown };
+  if (body.result !== 'error') {
+    return;
+  }
+  const exchangeCode = typeof body.error_code === 'string' ? body.error_code : String(body.error_code ?? '');
+  const errorMsg = typeof body.error_msg === 'string' ? body.error_msg : '';
+  throw new ProxyError(
+    `거래소 API 오류: coinone ${exchangeCode} - ${errorMsg}`,
+    'EXCHANGE_ERROR',
+    400,
+    exchangeCode,
+  );
 }
 
 /**
