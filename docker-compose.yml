@@ -57,6 +57,8 @@ services:
   # standalone 빌드로 최소한의 파일만 포함한다.
   # ---------------------------------------------------------------------------
   web:
+    # 운영 서버에서는 deploy.sh가 GHCR에서 받은 이미지에 이 이름을 붙인다
+    image: bitscope-web:latest
     build:
       context: .
       dockerfile: apps/web/Dockerfile
@@ -97,6 +99,8 @@ services:
   # 공개 시세 데이터 처리에 집중하며 API Key를 보유하지 않는다.
   # ---------------------------------------------------------------------------
   api:
+    # 운영 서버에서는 deploy.sh가 GHCR에서 받은 이미지에 이 이름을 붙인다
+    image: bitscope-api:latest
     build:
       context: .
       dockerfile: apps/api/Dockerfile

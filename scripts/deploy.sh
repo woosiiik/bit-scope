@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
 # =============================================================================
-# BitScope OCI VM 배포 스크립트
+# BitScope 서버 배포 스크립트
 #
-# OCI Always Free Tier VM(ARM)에 Docker Compose로 서비스를 배포한다.
-# GitHub Actions에서 자동 호출되거나, 수동으로 실행할 수 있다.
+# GitHub Actions(build-images.yml)가 빌드한 이미지를 GHCR에서 내려받아 배포한다.
+# 서버 메모리가 작아 직접 빌드하면 MySQL까지 강제 종료될 수 있으므로 서버에서는 빌드하지 않는다.
 #
 # 사용법:
-#   ./scripts/deploy.sh                # 전체 배포 (빌드 + 재시작)
+#   ./scripts/deploy.sh                # 전체 배포 (이미지 교체 + 재시작)
 #   ./scripts/deploy.sh --web-only     # 프론트엔드(web)만 배포
 #   ./scripts/deploy.sh --api-only     # 백엔드(api)만 배포
-#   ./scripts/deploy.sh --no-build     # 빌드 없이 재시작만
-#   ./scripts/deploy.sh --rollback     # 이전 버전으로 롤백
+#   ./scripts/deploy.sh --no-build     # 이미지 교체 없이 코드/설정 반영과 재시작만
+#   ./scripts/deploy.sh --rollback     # 직전 배포 이전의 이미지로 롤백
 #
 # 환경 변수:
-#   DEPLOY_PATH - 배포 경로 (기본: /home/ubuntu/bitscope)
+#   DEPLOY_PATH    - 배포 경로 (기본: /home/ubuntu/bitscope)
+#   IMAGE_REGISTRY - 이미지 저장소 (기본: ghcr.io/woosiiik/bit-scope)
 #
 # 요구사항: NF2.4, NF6.4
 # =============================================================================
@@ -31,6 +32,9 @@ HEALTH_CHECK_TIMEOUT=120  # 초
 HEALTH_CHECK_INTERVAL=5   # 초
 HTTP_CHECK_TIMEOUT=30     # 초
 REQUIRED_SERVICES=(mysql api web nginx)
+IMAGE_REGISTRY="${IMAGE_REGISTRY:-ghcr.io/woosiiik/bit-scope}"
+IMAGE_WAIT_TIMEOUT=1200   # 초 (GitHub Actions 빌드 완료 대기)
+IMAGE_WAIT_INTERVAL=15    # 초
 
 # 색상 코드 (터미널 출력용)
 RED='\033[0;31m'
@@ -107,9 +111,9 @@ check_prerequisites() {
 
 # 동시 배포 방지
 #
-# 빌드가 겹치면 서버 메모리가 고갈되어 MySQL까지 강제 종료될 수 있다.
-# 잠금은 fd 9를 물려받은 자식 프로세스(docker compose build 등)가 모두 끝나야 풀리므로,
-# 스크립트만 종료되고 빌드가 남아 있는 경우에도 새 배포를 막는다.
+# 배포가 겹치면 이미지와 컨테이너가 뒤섞일 수 있다.
+# 잠금은 fd 9를 물려받은 자식 프로세스(docker pull 등)가 모두 끝나야 풀리므로,
+# 스크립트만 종료되고 하위 작업이 남아 있는 경우에도 새 배포를 막는다.
 acquire_lock() {
   # 진행 중인 배포의 정보를 지우지 않도록 추가 모드로 연다
   exec 9>>"${LOCK_FILE}"
@@ -132,22 +136,43 @@ on_exit() {
   fi
 }
 
+# 배포 대상(web|api|all)에 해당하는 서비스 이름 출력
+services_for() {
+  case "$1" in
+    web|api) echo "$1" ;;
+    all) echo "web api" ;;
+    *)
+      error "알 수 없는 배포 대상: $1"
+      return 1
+      ;;
+  esac
+}
+
 # 현재 상태 백업
+#
+# 실행 중인 이미지에 백업 태그를 붙여 둔다. 롤백할 때 다시 빌드하거나 내려받을 필요가 없다.
 backup_current_state() {
   log "현재 상태 백업 중..."
 
   mkdir -p "${BACKUP_DIR}"
+  cd "${DEPLOY_PATH}"
 
   local backup_name
   backup_name="backup-$(date '+%Y%m%d-%H%M%S')"
-  local backup_path="${BACKUP_DIR}/${backup_name}"
 
-  # 현재 커밋 해시 저장
-  cd "${DEPLOY_PATH}"
-  git rev-parse HEAD > "${backup_path}.commit" 2>/dev/null || true
+  local service container_id image_id
+  for service in web api; do
+    container_id=$(docker compose ps -aq "${service}")
+    if [ -z "${container_id}" ]; then
+      warn "${service} 컨테이너가 없어 이미지를 백업하지 않습니다."
+      continue
+    fi
+    image_id=$(docker inspect --format '{{.Image}}' "${container_id}")
+    docker tag "${image_id}" "bitscope-${service}:${backup_name}"
+  done
 
-  # 현재 Docker 이미지 태그 저장
-  docker compose ps --format '{{.Image}}' > "${backup_path}.images" 2>/dev/null || true
+  # 이미지 백업까지 끝난 뒤에 커밋을 기록해야 불완전한 백업이 롤백 대상이 되지 않는다
+  git rev-parse HEAD > "${BACKUP_DIR}/${backup_name}.commit"
 
   # 오래된 백업 정리 (최근 5개만 유지)
   ls -t "${BACKUP_DIR}"/backup-*.commit 2>/dev/null | tail -n +6 | while read -r old_backup; do
@@ -155,69 +180,108 @@ backup_current_state() {
     rm -f "${base_name}.commit" "${base_name}.images"
   done
 
+  # 백업 기록이 지워진 이미지 태그도 함께 정리
+  local tag
+  for service in web api; do
+    for tag in $(docker images --format '{{.Tag}}' --filter "reference=bitscope-${service}:backup-*"); do
+      if [ ! -f "${BACKUP_DIR}/${tag}.commit" ]; then
+        docker rmi "bitscope-${service}:${tag}" > /dev/null \
+          || warn "오래된 백업 이미지를 정리하지 못했습니다: bitscope-${service}:${tag}"
+      fi
+    done
+  done
+
   log "백업 완료: ${backup_name}"
-  echo "${backup_name}"
 }
 
-# 최신 코드 풀
-pull_latest() {
-  log "최신 코드 pull 중..."
+# 이미지 하나를 내려받는다. GitHub Actions 빌드가 끝나지 않았으면 기다린다.
+pull_image() {
+  local image="$1"
+  local deadline=$((SECONDS + IMAGE_WAIT_TIMEOUT))
+  local failures=0
+  local waiting=false
+  local output
+
+  log "이미지 내려받는 중: ${image}"
+  while ! output=$(docker pull -q "${image}" 2>&1); do
+    case "${output}" in
+      *"manifest unknown"*|*"not found"*)
+        # 저장소는 있지만 이 커밋의 이미지가 아직 없음
+        if [ "${waiting}" = false ]; then
+          log "아직 이미지가 없어 GitHub Actions 빌드를 기다립니다 (최대 ${IMAGE_WAIT_TIMEOUT}초)."
+          waiting=true
+        fi
+        ;;
+      *denied*|*unauthorized*)
+        error "이미지에 접근할 수 없습니다: ${image}"
+        error "GHCR 패키지가 공개(public) 상태인지, 이미지가 한 번이라도 빌드되었는지 확인해주세요."
+        return 1
+        ;;
+      *)
+        failures=$((failures + 1))
+        warn "이미지 다운로드 실패 (${failures}/3): ${output}"
+        if [ "${failures}" -ge 3 ]; then
+          error "이미지를 내려받지 못했습니다: ${image}"
+          return 1
+        fi
+        ;;
+    esac
+
+    if [ "${SECONDS}" -ge "${deadline}" ]; then
+      error "기다리는 동안 이미지가 만들어지지 않았습니다: ${image}"
+      error "GitHub Actions의 Build Images 실행 결과를 확인해주세요."
+      return 1
+    fi
+    sleep "${IMAGE_WAIT_INTERVAL}"
+  done
+}
+
+# 새 버전을 준비한다: 커밋 조회 -> 이미지 다운로드 -> 코드와 이미지 교체
+#
+# 이미지를 모두 받은 뒤에 코드를 교체하므로, 다운로드에 실패하면 서버 상태는 바뀌지 않는다.
+update_release() {
+  local target="$1"
+  local skip_images="$2"
   cd "${DEPLOY_PATH}"
 
   git fetch origin main
-  git reset --hard origin/main
+  local commit services service
+  commit=$(git rev-parse origin/main)
+  services=$(services_for "${target}")
+  log "배포할 커밋: ${commit}"
 
-  log "코드 업데이트 완료: $(git rev-parse --short HEAD)"
+  if [ "${skip_images}" = false ]; then
+    for service in ${services}; do
+      pull_image "${IMAGE_REGISTRY}/${service}:${commit}"
+    done
+  fi
+
+  git reset --hard "${commit}"
+
+  if [ "${skip_images}" = false ]; then
+    for service in ${services}; do
+      docker tag "${IMAGE_REGISTRY}/${service}:${commit}" "bitscope-${service}:latest"
+      # bitscope-<서비스> 태그로 관리하므로 저장소 태그는 남겨 두지 않는다
+      docker rmi "${IMAGE_REGISTRY}/${service}:${commit}" > /dev/null \
+        || warn "저장소 태그를 정리하지 못했습니다: ${IMAGE_REGISTRY}/${service}:${commit}"
+    done
+  fi
+
+  log "코드와 이미지 업데이트 완료: $(git rev-parse --short HEAD)"
 }
 
-# Docker 이미지 빌드
-build_images() {
-  local target="$1"
-  cd "${DEPLOY_PATH}"
-
-  case "${target}" in
-    "web")
-      log "프론트엔드(web) Docker 이미지 빌드 중..."
-      docker compose build --no-cache web
-      ;;
-    "api")
-      log "백엔드(api) Docker 이미지 빌드 중..."
-      docker compose build --no-cache api
-      ;;
-    "all")
-      log "전체 Docker 이미지 빌드 중..."
-      docker compose build --no-cache web api
-      ;;
-    *)
-      error "알 수 없는 빌드 타겟: ${target}"
-      exit 1
-      ;;
-  esac
-
-  log "Docker 이미지 빌드 완료"
-}
-
-# 서비스 재시작
+# 서비스 재시작 (서버에서 이미지를 빌드하지 않도록 --no-build를 사용한다)
 restart_services() {
   local target="$1"
   cd "${DEPLOY_PATH}"
 
+  log "서비스 재시작 중: ${target}"
   case "${target}" in
-    "web")
-      log "프론트엔드(web) 서비스 재시작 중..."
-      docker compose up -d web
-      ;;
-    "api")
-      log "백엔드(api) 서비스 재시작 중..."
-      docker compose up -d api
-      ;;
-    "all")
-      log "전체 서비스 재시작 중..."
-      docker compose up -d
-      ;;
+    web|api) docker compose up -d --no-build "${target}" ;;
+    all) docker compose up -d --no-build ;;
     *)
-      error "알 수 없는 재시작 타겟: ${target}"
-      exit 1
+      error "알 수 없는 재시작 대상: ${target}"
+      return 1
       ;;
   esac
 }
@@ -368,13 +432,22 @@ rollback() {
     exit 1
   fi
 
-  local commit_hash
+  local backup_name commit_hash service
+  backup_name=$(basename "${latest_backup}" .commit)
   commit_hash=$(cat "${latest_backup}")
-  log "롤백 대상 커밋: ${commit_hash}"
+
+  for service in web api; do
+    if ! docker image inspect "bitscope-${service}:${backup_name}" &> /dev/null; then
+      error "백업 이미지가 없어 롤백할 수 없습니다: bitscope-${service}:${backup_name}"
+      exit 1
+    fi
+  done
+  log "롤백 대상: ${backup_name} (커밋 ${commit_hash})"
 
   git checkout "${commit_hash}"
-
-  build_images "all"
+  for service in web api; do
+    docker tag "bitscope-${service}:${backup_name}" "bitscope-${service}:latest"
+  done
 
   if restart_and_verify "all"; then
     log "롤백 완료"
@@ -413,7 +486,7 @@ print_status() {
 
 main() {
   local mode="all"
-  local skip_build=false
+  local skip_images=false
   local do_rollback=false
   local args="$*"
 
@@ -429,7 +502,7 @@ main() {
         shift
         ;;
       --no-build)
-        skip_build=true
+        skip_images=true
         shift
         ;;
       --rollback)
@@ -442,8 +515,8 @@ main() {
         echo "옵션:"
         echo "  --web-only    프론트엔드(web)만 배포"
         echo "  --api-only    백엔드(api)만 배포"
-        echo "  --no-build    빌드 없이 재시작만"
-        echo "  --rollback    이전 버전으로 롤백"
+        echo "  --no-build    이미지 교체 없이 코드/설정 반영과 재시작만"
+        echo "  --rollback    직전 배포 이전의 이미지로 롤백"
         echo "  -h, --help    도움말 표시"
         exit 0
         ;;
@@ -468,13 +541,8 @@ main() {
   # 백업
   backup_current_state
 
-  # 코드 업데이트
-  pull_latest
-
-  # 빌드
-  if [ "${skip_build}" = false ]; then
-    build_images "${mode}"
-  fi
+  # 코드와 이미지 업데이트
+  update_release "${mode}" "${skip_images}"
 
   # 서비스 재시작 및 확인
   if restart_and_verify "${mode}"; then

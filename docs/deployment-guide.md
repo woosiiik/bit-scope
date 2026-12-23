@@ -288,11 +288,20 @@ cd /home/ubuntu/bitscope
 ./scripts/deploy.sh --api-only   # 백엔드만
 ```
 
-`deploy.sh`는 최신 코드 pull, 빌드, 재시작, nginx 갱신, 접속 확인까지 수행한다.
+이미지는 서버가 아니라 GitHub Actions(`.github/workflows/build-images.yml`)에서 빌드한다. main에 푸시하면 빌드가 시작되고, `deploy.sh`는 해당 커밋의 이미지가 준비될 때까지 기다렸다가 내려받아 교체한다.
 
-- 다른 배포가 진행 중이면 바로 종료한다. 빌드가 겹치면 서버 메모리가 고갈될 수 있다.
+- 이미지를 모두 받은 뒤에 코드와 컨테이너를 교체한다. 빌드나 다운로드가 실패하면 서비스는 그대로 유지된다.
+- 다른 배포가 진행 중이면 바로 종료한다.
 - 모든 서비스가 healthy이고 nginx를 거친 접속이 200일 때만 성공으로 끝난다. 실패하면 종료 코드 1을 반환하고 `deploy.log`에 원인을 남긴다.
-- `docker compose build`를 직접 실행하면 위 보호 장치가 적용되지 않으므로 `deploy.sh`를 사용한다.
+- 서버에서 `docker compose build`를 직접 실행하지 않는다. 메모리가 부족해지면 MySQL까지 강제 종료될 수 있다.
+
+#### GitHub 최초 설정
+
+1. 저장소 Settings > Secrets and variables > Actions > Variables에 다음 값을 등록한다. 브라우저 번들에 포함되는 공개 값이다.
+   - `NEXT_PUBLIC_API_URL`
+   - `NEXT_PUBLIC_WS_URL`
+   - `NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID`
+2. 첫 빌드 후 GHCR 패키지 `bit-scope/web`, `bit-scope/api`를 공개(public)로 바꾼다. 서버가 로그인 없이 내려받기 위해 필요하다.
 
 ### 서비스 재시작 (코드 변경 없이)
 
@@ -307,6 +316,8 @@ sudo docker compose up -d --force-recreate web  # 컨테이너 재생성
 ```bash
 ./scripts/deploy.sh --rollback
 ```
+
+직전 배포를 시작할 때 백업해 둔 web/api 이미지와 코드로 되돌린다. 최근 5개 배포의 이미지를 서버에 보관한다.
 
 ### DB 백업/복원
 
