@@ -38,6 +38,7 @@ docker-compose.override.yml
 
 # Deploy
 deploy.log
+deploy.lock
 backups/
 
 # Misc

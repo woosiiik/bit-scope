@@ -283,31 +283,16 @@ crontab -e
 ```bash
 cd /home/ubuntu/bitscope
 
-# 최신 코드 pull
-git pull origin main
-
-# 재빌드 + 재시작
-sudo docker compose up -d --build
-
-# 또는 deploy.sh 사용
-./scripts/deploy.sh
+./scripts/deploy.sh              # 전체
+./scripts/deploy.sh --web-only   # 프론트엔드만
+./scripts/deploy.sh --api-only   # 백엔드만
 ```
 
-### 특정 서비스만 업데이트
+`deploy.sh`는 최신 코드 pull, 빌드, 재시작, nginx 갱신, 접속 확인까지 수행한다.
 
-```bash
-# 프론트엔드만 (NEXT_PUBLIC_ 변경 시 --no-cache 필요)
-sudo docker compose build --no-cache web
-sudo docker compose up -d --force-recreate web
-
-# 백엔드만
-sudo docker compose build --no-cache api
-sudo docker compose up -d --force-recreate api
-
-# 또는 deploy.sh 사용
-./scripts/deploy.sh --web-only
-./scripts/deploy.sh --api-only
-```
+- 다른 배포가 진행 중이면 바로 종료한다. 빌드가 겹치면 서버 메모리가 고갈될 수 있다.
+- 모든 서비스가 healthy이고 nginx를 거친 접속이 200일 때만 성공으로 끝난다. 실패하면 종료 코드 1을 반환하고 `deploy.log`에 원인을 남긴다.
+- `docker compose build`를 직접 실행하면 위 보호 장치가 적용되지 않으므로 `deploy.sh`를 사용한다.
 
 ### 서비스 재시작 (코드 변경 없이)
 
